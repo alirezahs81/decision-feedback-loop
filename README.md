@@ -6,10 +6,10 @@ Most ML demos stop at `train` and `serve`. This project closes the gap that matt
 
 1. Log every prediction (score, model version, features)
 2. Attach ground-truth labels when they arrive
-3. Measure online quality in a time window
-4. Emit a **retrain signal** when accuracy or label coverage drops
+3. Measure online quality (accuracy, precision, recall, F1)
+4. Emit a **retrain signal** (optional webhook) when accuracy drops
 
-Pairs naturally with a retraining pipeline (e.g. [mlops-retraining-pipeline](https://github.com/alirezahs81/mlops-retraining-pipeline)).
+Pairs with a retraining pipeline such as [mlops-retraining-pipeline](https://github.com/alirezahs81/mlops-retraining-pipeline).
 
 ## Quick start
 
@@ -21,6 +21,16 @@ dfl demo
 dfl serve   # http://127.0.0.1:8090/docs
 ```
 
+### Persistence
+
+By default the API writes to **`.dfl/predictions.db`** (survives restart).
+
+```bash
+export DFL_DB_PATH=/tmp/dfl.db
+export DFL_RETRAIN_WEBHOOK=https://example.com/hooks/retrain   # optional
+dfl serve
+```
+
 ## API
 
 | Method | Path | Purpose |
@@ -28,31 +38,14 @@ dfl serve   # http://127.0.0.1:8090/docs
 | `POST` | `/predict` | Log a prediction |
 | `POST` | `/feedback/{prediction_id}` | Attach `true_label` |
 | `GET` | `/quality?window_hours=24` | Online metrics |
-| `GET` | `/retrain-signal` | Should we retrain? |
-| `GET` | `/health` | Liveness |
-
-### Example
-
-```bash
-# predict
-curl -s -X POST localhost:8090/predict \
-  -H 'content-type: application/json' \
-  -d '{"score": 0.82, "model_version": "v1", "entity_id": "u1"}'
-
-# feedback (use prediction_id from response)
-curl -s -X POST localhost:8090/feedback/pred_... \
-  -H 'content-type: application/json' \
-  -d '{"true_label": 1}'
-
-curl -s localhost:8090/quality
-curl -s localhost:8090/retrain-signal
-```
+| `GET` | `/retrain-signal?notify=true` | Should we retrain? (+ webhook) |
+| `GET` | `/health` | Liveness + `db_path` |
 
 ## Retrain logic (MVP)
 
 - **CRITICAL / should_retrain=true** when enough labels exist and accuracy < threshold (default 0.7)
 - **WARN** when label rate is low
-- Configurable: `accuracy_threshold`, `min_labeled`, `min_label_rate`, `window_hours`
+- Optional `DFL_RETRAIN_WEBHOOK`: POST full signal JSON when retrain is required
 
 ## Layout
 
@@ -61,7 +54,7 @@ src/decision_feedback/
   models.py
   store/sqlite_store.py
   service/loop.py
-  api/app.py
+  api/app.py          # create_app(), file-backed DB
   cli/main.py
 ```
 
