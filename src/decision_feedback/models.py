@@ -53,6 +53,9 @@ class QualityReport(BaseModel):
     unlabeled: int
     label_rate: float
     accuracy: float | None = None
+    precision: float | None = None
+    recall: float | None = None
+    f1: float | None = None
     mean_score: float | None = None
     model_versions: dict[str, int] = Field(default_factory=dict)
 
@@ -65,6 +68,7 @@ class RetrainSignal(BaseModel):
     accuracy_threshold: float
     min_labeled: int
     min_label_rate: float
+    webhook_delivered: bool | None = None
 
 
 class DemoResult(BaseModel):

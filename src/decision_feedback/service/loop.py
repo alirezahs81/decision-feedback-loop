@@ -2,6 +2,11 @@
 
 from __future__ import annotations
 
+import json
+import logging
+import os
+import urllib.error
+import urllib.request
 from collections import Counter
 
 from decision_feedback.models import (
@@ -14,6 +19,35 @@ from decision_feedback.models import (
 )
 from decision_feedback.store.sqlite_store import SQLiteStore
 
+logger = logging.getLogger(__name__)
+
+
+def _binary_metrics(
+    rows: list[PredictionRecord],
+) -> tuple[float | None, float | None, float | None, float | None]:
+    """Return accuracy, precision, recall, f1 for binary 0/1 labels."""
+    labeled = [
+        r
+        for r in rows
+        if r.true_label is not None and r.predicted_label is not None
+    ]
+    if not labeled:
+        return None, None, None, None
+
+    correct = sum(1 for r in labeled if r.predicted_label == r.true_label)
+    accuracy = correct / len(labeled)
+
+    tp = sum(1 for r in labeled if r.predicted_label == 1 and r.true_label == 1)
+    fp = sum(1 for r in labeled if r.predicted_label == 1 and r.true_label == 0)
+    fn = sum(1 for r in labeled if r.predicted_label == 0 and r.true_label == 1)
+
+    precision = tp / (tp + fp) if (tp + fp) else None
+    recall = tp / (tp + fn) if (tp + fn) else None
+    f1 = None
+    if precision is not None and recall is not None and (precision + recall) > 0:
+        f1 = 2 * precision * recall / (precision + recall)
+    return accuracy, precision, recall, f1
+
 
 class FeedbackLoop:
     def __init__(
@@ -24,12 +58,14 @@ class FeedbackLoop:
         min_labeled: int = 20,
         min_label_rate: float = 0.3,
         window_hours: float = 24.0,
+        webhook_url: str | None = None,
     ) -> None:
         self.store = store or SQLiteStore(":memory:")
         self.accuracy_threshold = accuracy_threshold
         self.min_labeled = min_labeled
         self.min_label_rate = min_label_rate
         self.window_hours = window_hours
+        self.webhook_url = webhook_url or os.environ.get("DFL_RETRAIN_WEBHOOK")
 
     def predict(self, payload: PredictionCreate) -> PredictionRecord:
         return self.store.log_prediction(payload)
@@ -45,15 +81,9 @@ class FeedbackLoop:
         labeled = len(labeled_rows)
         unlabeled = total - labeled
         label_rate = (labeled / total) if total else 0.0
-        accuracy = None
+        accuracy, precision, recall, f1 = _binary_metrics(rows)
         mean_score = None
         if labeled_rows:
-            correct = sum(
-                1
-                for r in labeled_rows
-                if r.predicted_label is not None and r.predicted_label == r.true_label
-            )
-            accuracy = correct / labeled
             mean_score = sum(r.score for r in labeled_rows) / labeled
         versions = Counter(r.model_version for r in rows)
         return QualityReport(
@@ -63,11 +93,19 @@ class FeedbackLoop:
             unlabeled=unlabeled,
             label_rate=label_rate,
             accuracy=accuracy,
+            precision=precision,
+            recall=recall,
+            f1=f1,
             mean_score=mean_score,
             model_versions=dict(versions),
         )
 
-    def retrain_signal(self, window_hours: float | None = None) -> RetrainSignal:
+    def retrain_signal(
+        self,
+        window_hours: float | None = None,
+        *,
+        notify: bool = True,
+    ) -> RetrainSignal:
         report = self.quality(window_hours)
         reasons: list[str] = []
         severity = RetrainSeverity.NONE
@@ -92,18 +130,40 @@ class FeedbackLoop:
             )
             severity = RetrainSeverity.CRITICAL
 
-        should = severity == RetrainSeverity.CRITICAL or (
-            severity == RetrainSeverity.WARN and report.labeled >= self.min_labeled
-        )
+        should = severity == RetrainSeverity.CRITICAL
         if not reasons:
             reasons.append("quality within thresholds")
 
-        return RetrainSignal(
-            should_retrain=should and severity == RetrainSeverity.CRITICAL,
+        signal = RetrainSignal(
+            should_retrain=should,
             severity=severity,
             reasons=reasons,
             quality=report,
             accuracy_threshold=self.accuracy_threshold,
             min_labeled=self.min_labeled,
             min_label_rate=self.min_label_rate,
+            webhook_delivered=None,
         )
+
+        if notify and should and self.webhook_url:
+            signal.webhook_delivered = self._post_webhook(signal)
+        return signal
+
+    def _post_webhook(self, signal: RetrainSignal) -> bool:
+        url = self.webhook_url
+        if not url:
+            return False
+        data = signal.model_dump(mode="json")
+        body = json.dumps(data).encode("utf-8")
+        req = urllib.request.Request(
+            url,
+            data=body,
+            headers={"Content-Type": "application/json", "User-Agent": "decision-feedback-loop/0.1"},
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                return 200 <= getattr(resp, "status", 200) < 300
+        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            logger.warning("retrain webhook failed: %s", exc)
+            return False
